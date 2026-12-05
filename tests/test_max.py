@@ -182,3 +182,110 @@ async def test_user_name_includes_surname(fields, expected):
         get_user=AsyncMock(return_value=User(id=2, names=[fields])),
     )
     assert await MaxClient(client).user_name(2) == expected
+
+
+async def test_pymax_250_dispatcher_on_start_and_default_arg_callback(tmp_path):
+    from pymax.config import ExtraConfig
+    from pymax.protocol import Command, InboundFrame, Opcode
+    from pymax.versions.catalog import VersionCatalog
+
+    from maxgate.max.client import GateClient
+    from maxgate.max.providers import SavedSessionOnly
+
+    client = GateClient(
+        phone="+1000",
+        work_dir=str(tmp_path),
+        catalog=VersionCatalog(),
+        auth_flow=SavedSessionOnly(),
+        extra_config=ExtraConfig(persist_session=False, relogin=False, log_level="WARNING"),
+    )
+    adapter = MaxClient(client)
+    started = asyncio.Event()
+    received = []
+
+    async def on_start(_):
+        started.set()
+
+    async def handle_message(msg):
+        received.append(msg.text)
+
+    async def callback(data, _, method=handle_message):
+        await method(data)
+
+    adapter.on("start", on_start)
+    adapter.on("message", callback)
+    reactions = []
+
+    async def on_reaction(event, _):
+        reactions.append((event.chat_id, event.message_id, event.total_count))
+
+    adapter.on("reaction_update", on_reaction)
+
+    client._config = await client._prepare_config()
+    client._connection = SimpleNamespace(on_event=None, on_close=None, is_open=False)
+    app = client._build_app()
+
+    await app.dispatcher.emit_start(client)
+    await asyncio.wait_for(asyncio.gather(adapter.ready.wait(), started.wait()), 1)
+    await app.dispatcher.dispatch(
+        InboundFrame(
+            opcode=Opcode.NOTIF_MESSAGE,
+            cmd=Command.REQUEST,
+            seq=1,
+            payload={
+                "chatId": 10,
+                "message": {"id": 1, "sender": 2, "time": 1000, "type": "USER", "text": "hi"},
+            },
+            raw={},
+        )
+    )
+    await app.dispatcher.dispatch(
+        InboundFrame(
+            opcode=Opcode.NOTIF_MSG_REACTIONS_CHANGED,
+            cmd=Command.REQUEST,
+            seq=2,
+            payload={
+                "chatId": 10,
+                "messageId": 1,
+                "counters": [{"reaction": "🔥", "count": 1}],
+                "totalCount": 1,
+            },
+            raw={},
+        )
+    )
+    assert received == ["hi"]
+    assert reactions == [(10, 1, 1)]
+    await app.dispatcher.stop_startup_tasks()
+
+
+def test_from_max_handles_pymax_250_inline_keyboard_and_post_id():
+    from pymax.types import AttachmentType
+
+    from maxgate.max.messages import from_max
+
+    msg = Message.model_validate(
+        {
+            "id": 10,
+            "chatId": -100,
+            "postId": 5,
+            "sender": 2,
+            "time": 1000,
+            "type": "USER",
+            "text": "Service message",
+            "attaches": [
+                {
+                    "_type": "INLINE_KEYBOARD",
+                    "callbackId": "cb-1",
+                    "keyboard": {
+                        "buttons": [
+                            [{"type": "LINK", "text": "Open", "url": "https://example.org"}]
+                        ]
+                    },
+                }
+            ],
+        }
+    )
+    relay = from_max(msg)
+    assert msg.post_id == 5
+    assert relay.text == "Service message"
+    assert [n.text for n in relay.notes] == [f"Вложение MAX: {AttachmentType.INLINE_KEYBOARD}"]

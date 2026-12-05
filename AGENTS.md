@@ -9,7 +9,7 @@ Topic уходят обратно в MAX. Один Gate обслуживает �
 Общение и документация на русском; термины кода (Account, Owner, Inbox, Topic, ChatLink,
 MessageLink, Relay, Echo, Catch-up, Note) на английском. Глоссарий с запрещёнными синонимами:
 `CONTEXT.md`. Архитектура, модель данных, потоки и границы v1: `docs/design.md`. Решения: `docs/adr/`.
-Проверенные факты о PyMax 2.4.1 и Bot API: `docs/research/`. Хронология работ: `docs/implementation-log.md`. Развёртывание: `docs/deploy.md`.
+Проверенные факты о PyMax (2.4.1, 2.5.0) и Bot API: `docs/research/`. Хронология работ: `docs/implementation-log.md`. Развёртывание: `docs/deploy.md`.
 
 ## Команды
 
@@ -60,7 +60,7 @@ Dokploy поднимает `docker-compose.dokploy.yml`. Остальные ве
   смещения Entity в UTF-16, разбиение текста). Тестируется без адаптеров.
 - `max/`, `tg/`: адаптеры PyMax и aiogram за узкими интерфейсами. `max/store.py` реализует
   `StoreProtocol` PyMax поверх таблицы `max_sessions` с шифрованием токена (ADR-0002).
-  `max/uploads.py` и `max/plaintext.py` подменяют части PyMax 2.4.1 (TLS для `*.oneme.ru`
+  `max/uploads.py` и `max/plaintext.py` подменяют части PyMax 2.5.0 (TLS для `*.oneme.ru`
   ограниченным контекстом, без изменения системного хранилища сертификатов).
 - `relay/`: `RelayEngine` с FIFO-очередью и одним воркером на ChatLink; повторы 1/5/30 с,
   429 Telegram соблюдается по `retry_after`; окончательные ApiError MAX не повторяются

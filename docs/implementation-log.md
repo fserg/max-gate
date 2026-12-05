@@ -109,3 +109,25 @@
   не сбрасывает Inbox и Topic, в отличие от смены основного Owner или режима Inbox.
   В режиме private Inbox остаётся личным чатом основного Owner, поэтому дополнительные Owner
   имеют смысл при `inbox_mode=supergroup`. `ruff` чисто, `pytest` 224 зелёных.
+
+## 5 декабря 2026
+
+- Обновление `maxapi-python` (`pymax`) `2.4.1 → 2.5.0` (отчёт: `docs/research/pymax-2.5.0.md`):
+  в `GateUploadService` перенесено исправление разбора URL загрузки фото из 2.5.0 (`photos` /
+  `photoIds`, fallback на единственный ключ) с сохранением ограниченного TLS-контекста
+  (`*.oneme.ru`, HTTPS-only, без авторедиректов). Проверена работа `GateClient` и
+  `GateMessageService`, `max-check 1` прошёл без SMS (50 чатов).
+- По итогам живой проверки отправки крупных файлов увеличены таймауты загрузки/скачивания
+  медиа (`tg/media.py`: 300 с; `max/media.py`: total 600 с, sock_read 60 с), чтобы медленная
+  отдача больших файлов в Telegram не вызывала ложные повторы и дубликаты, и добавлено
+  логирование промежуточных повторов в `relay/queue.py`.
+- Добавлен Relay реакций MAX → Telegram (живой проверкой подтверждена доставка `opcode=155`
+  `NOTIF_MSG_REACTIONS_CHANGED` в PyMax 2.5.0): подписка `reaction_update` в `MaxClient` и
+  `AccountRunner`, `pick_other_reaction` в `domain`, `TgBot.set_reaction` с переключением
+  `U+FE0F`, Fallback-Note при неподдерживаемом эмодзи Telegram и дедупликация в `RelayEngine`.
+  Обновлён `docs/design.md` (§2, §6.4, §12).
+- Добавлена замена токена Telegram-бота в настройках существующего Account (`PATCH /accounts/{id}`,
+  `Supervisor.patch`, UI `account_settings`): проверка токена через `getMe` (и `has_topics_enabled`
+  для `private`), сохранение Inbox и Topic при перевыпуске токена того же бота, сброс Inbox/Topic
+  и проверка уникальности при смене бота, автоперезапуск Account в состоянии `active` или `error`
+  при наличии сохранённой Session. `ruff` чисто, `pytest` 249 зелёных.

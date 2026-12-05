@@ -6,7 +6,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
-from maxgate.relay.errors import permanent_max_error
+from maxgate.relay.errors import permanent_max_error, reason
 
 
 @dataclass
@@ -59,6 +59,13 @@ class ChatQueues:
                                 "Relay failure handler failed (%s)", type(failure).__name__
                             )
                         return
+                    logging.getLogger("maxgate").warning(
+                        "Relay retry %s/%s direction=%s (%s)",
+                        attempt + 1,
+                        len(delays),
+                        job.direction,
+                        reason(exc),
+                    )
                     break
 
     async def _worker(self, key):

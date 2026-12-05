@@ -7,6 +7,7 @@ from maxgate.domain import (
     Note,
     RelayMessage,
     max_entities,
+    pick_other_reaction,
     render,
     split_text,
     utf16_length,
@@ -138,3 +139,29 @@ def test_forward_real_message_entities_and_nested_source():
     assert relay.entities[0].type == "bold"
     assert relay.entities[0].offset == utf16_length("↪️ Переслано от source\n")
     assert relay.entities[0].length == 6
+
+
+def test_pick_other_reaction_subtracts_owner_and_picks_top():
+    assert pick_other_reaction(None) is None
+    assert pick_other_reaction([]) is None
+    assert pick_other_reaction([{"reaction": "🔥", "count": 1}]) == "🔥"
+    assert pick_other_reaction([{"reaction": "👍", "count": 1}], own_emoji="👍") is None
+    assert pick_other_reaction([{"reaction": "❤️", "count": 1}], own_emoji="❤") is None
+    assert pick_other_reaction([{"reaction": "👍", "count": 2}], own_emoji="👍") == "👍"
+    assert (
+        pick_other_reaction(
+            [{"reaction": "👍", "count": 1}, {"reaction": "🔥", "count": 1}],
+            own_emoji="👍",
+        )
+        == "🔥"
+    )
+    assert (
+        pick_other_reaction(
+            [
+                SimpleNamespace(reaction="🔥", count=1),
+                SimpleNamespace(reaction="👍", count=3),
+            ],
+            own_emoji=None,
+        )
+        == "👍"
+    )

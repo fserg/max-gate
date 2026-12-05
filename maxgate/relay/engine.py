@@ -6,7 +6,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from maxgate.domain import RelayMessage, join_text, render, utf16_length, value
+from maxgate.domain import (
+    RelayMessage,
+    join_text,
+    pick_other_reaction,
+    render,
+    utf16_length,
+    value,
+)
 from maxgate.max.media import AttachmentUnavailable, MediaTooLarge
 from maxgate.max.messages import from_max
 from maxgate.relay.errors import max_api_error, permanent_max_error, reason, thread_missing
@@ -48,8 +55,16 @@ class RelayEngine:
         self.chats = {}
         self.last_event_time = None
         self.attachment_signatures = {}
+        self.own_reactions = {}
+        self.bot_reactions = {}
         self.closed = False
         self.deleted_messages = set()
+
+    @staticmethod
+    def _remember(cache, key, item, limit=1000):
+        cache[key] = item
+        if len(cache) > limit:
+            cache.pop(next(iter(cache)))
 
     async def inbox_bound(self):
         self.bound_at = self.clock()
@@ -544,6 +559,8 @@ class RelayEngine:
                 await self.tg.note("⛔ Topic не связан с MAX", reply_to=event.message_id)
                 return
 
+            key = (link.id, row.max_message_id)
+
             async def failed(exc):
                 await self.event(f"Reaction failed: {reason(exc)}", "WARNING")
                 text = "⛔ не удалось изменить реакцию в MAX"
@@ -568,6 +585,7 @@ class RelayEngine:
                         )
                         text = f"⛔ MAX не поддерживает реакцию {emoji}, снять реакцию в MAX не удалось"
                     else:
+                        self.own_reactions.pop(key, None)
                         text = f"⛔ MAX не поддерживает реакцию {emoji}, реакция в MAX снята"
                 await self.tg.note(text, topic_id=link.topic_id, reply_to=event.message_id)
 
@@ -579,6 +597,7 @@ class RelayEngine:
                     raise ValueError("MAX supports one ordinary emoji reaction")
                 if event.new_reaction:
                     emoji = event.new_reaction[0].emoji
+                    applied = emoji
                     try:
                         await self.max.add_reaction(link.max_chat_id, row.max_message_id, emoji)
                     except Exception as exc:
@@ -589,14 +608,85 @@ class RelayEngine:
                         }:
                             raise
                         # A single alternate wire representation, not a queue retry.
-                        alternate = (
+                        applied = (
                             emoji.replace("\ufe0f", "") if "\ufe0f" in emoji else emoji + "\ufe0f"
                         )
-                        await self.max.add_reaction(link.max_chat_id, row.max_message_id, alternate)
+                        await self.max.add_reaction(link.max_chat_id, row.max_message_id, applied)
+                    self._remember(self.own_reactions, key, applied)
+                    action = "add"
                 else:
                     await self.max.remove_reaction(link.max_chat_id, row.max_message_id)
+                    self.own_reactions.pop(key, None)
+                    action = "remove"
+                logging.getLogger("maxgate").info(
+                    "Relay tg_to_max reaction account=%s chat=%s max_id=%s action=%s",
+                    self.account.id,
+                    link.max_chat_id,
+                    row.max_message_id,
+                    action,
+                )
 
             self.queues.submit(link.id, Job(run, failed, "tg_to_max", once=True), lane="reaction")
+
+    async def max_reaction(self, event):
+        if self.closed or event.chat_id is None or event.message_id is None:
+            return
+        async with self.ingest_lock:
+            link = await self.store.chat(max_chat_id=event.chat_id)
+            if link is None or link.topic_id is None or not self._allowed(link):
+                return
+
+            async def failed(exc):
+                await self.event(f"MAX reaction failed: {reason(exc)}", "WARNING")
+
+            async def run():
+                if self.account.inbox_chat_id is None:
+                    return
+                current = await self.store.chat(link_id=link.id)
+                if current is None or current.topic_id is None or not self._allowed(current):
+                    return
+                rows = await self.store.messages(current.id, max_id=event.message_id)
+                if not rows:
+                    return
+                key = (current.id, event.message_id)
+                your = getattr(event, "your_reaction", None)
+                total = getattr(event, "total_count", 0)
+                counters = getattr(event, "counters", None)
+                if your:
+                    self._remember(self.own_reactions, key, your)
+                elif total == 0:
+                    self.own_reactions.pop(key, None)
+                if counters is None and total > 0:
+                    return
+                target = pick_other_reaction(counters or [], self.own_reactions.get(key))
+                if key in self.bot_reactions and self.bot_reactions[key] == target:
+                    return
+                if target is None and not self.bot_reactions.get(key) and total > 0:
+                    return
+                tg_id = rows[0].tg_message_id
+                applied = await self.tg.set_reaction(tg_id, target)
+                action = "clear" if target is None else "set"
+                if target is not None and not applied:
+                    if self.bot_reactions.get(key):
+                        try:
+                            await self.tg.set_reaction(tg_id, None)
+                        except Exception:
+                            pass
+                    await self.tg.note(
+                        f"ℹ️ Реакция в MAX: {target}", topic_id=current.topic_id, reply_to=tg_id
+                    )
+                    action = "fallback"
+                self._remember(self.bot_reactions, key, target)
+                logging.getLogger("maxgate").info(
+                    "Relay max_to_tg reaction account=%s chat=%s max_id=%s tg_id=%s action=%s",
+                    self.account.id,
+                    current.max_chat_id,
+                    event.message_id,
+                    tg_id,
+                    action,
+                )
+
+            self.queues.submit(link.id, Job(run, failed, "max_to_tg", once=True), lane="reaction")
 
     async def chat_update(self, chat):
         if self.closed:

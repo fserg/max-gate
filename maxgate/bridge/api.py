@@ -3,13 +3,16 @@ import hmac
 from typing import Literal
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramUnauthorizedError
+from aiogram.utils.token import TokenValidationError
 from aiohttp import web
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from maxgate.bridge.supervisor import BotConflict
 from maxgate.db.models import Account, AccountEvent
+from maxgate.diagnostics import register_secret
 from maxgate.relay.storage import RelayStorage
 from maxgate.tg.bot import TgBot
 from maxgate.tg.topics import ensure_topic
@@ -51,6 +54,7 @@ class PatchAccount(BaseModel):
     extra_owner_tg_user_ids: list[int] = Field(default=None, max_length=MAX_EXTRA_OWNERS)
     inbox_mode: Literal["private", "supergroup"] = None
     relay_channels: bool = None
+    tg_bot_token: SecretStr = None
 
     _extra_owners = field_validator("extra_owner_tg_user_ids")(normalize_extra_owners)
 
@@ -150,20 +154,35 @@ class InternalApi:
     async def get(self, request):
         return web.json_response(account_json(await self._account(request)))
 
-    async def create(self, request):
-        data = CreateAccount.model_validate(await request.json())
-        bot = self.bot_factory(data.tg_bot_token.get_secret_value())
+    async def _validate_bot_token(self, raw_token: str, inbox_mode: str):
+        raw_token = raw_token.strip()
+        if not raw_token:
+            raise web.HTTPBadRequest(text="Invalid Telegram bot token")
+        register_secret(raw_token)
         try:
-            me = await bot.get_me()
-            if data.inbox_mode == "private" and not me.has_topics_enabled:
+            bot = self.bot_factory(raw_token)
+        except TokenValidationError:
+            raise web.HTTPBadRequest(text="Invalid Telegram bot token") from None
+        try:
+            try:
+                me = await bot.get_me()
+            except TelegramUnauthorizedError:
+                raise web.HTTPBadRequest(text="Invalid Telegram bot token") from None
+            if inbox_mode == "private" and not me.has_topics_enabled:
                 raise web.HTTPBadRequest(text="Bot requires has_topics_enabled")
+            return me
         finally:
             await bot.session.close()
+
+    async def create(self, request):
+        data = CreateAccount.model_validate(await request.json())
+        raw_token = data.tg_bot_token.get_secret_value().strip()
+        me = await self._validate_bot_token(raw_token, data.inbox_mode)
         account = Account(
             tg_bot_id=me.id,
             name=data.name,
             phone=data.phone,
-            tg_bot_token_enc=self.supervisor.crypto.encrypt(data.tg_bot_token.get_secret_value()),
+            tg_bot_token_enc=self.supervisor.crypto.encrypt(raw_token),
             owner_tg_user_id=data.owner_tg_user_id,
             extra_owner_tg_user_ids=data.extra_owner_tg_user_ids,
             inbox_mode=data.inbox_mode,
@@ -186,8 +205,22 @@ class InternalApi:
 
     async def patch(self, request):
         account = await self._account(request)
-        data = PatchAccount.model_validate(await request.json()).model_dump(exclude_unset=True)
-        return web.json_response(account_json(await self.supervisor.patch(account.id, data)))
+        parsed = PatchAccount.model_validate(await request.json())
+        data = parsed.model_dump(exclude_unset=True)
+        token_secret = data.pop("tg_bot_token", None)
+        if token_secret is not None:
+            raw_token = token_secret.get_secret_value().strip()
+            target_mode = data.get("inbox_mode", account.inbox_mode)
+            me = await self._validate_bot_token(raw_token, target_mode)
+            data["tg_bot_id"] = me.id
+            data["tg_bot_token_enc"] = self.supervisor.crypto.encrypt(raw_token)
+        try:
+            updated = await self.supervisor.patch(account.id, data)
+        except BotConflict:
+            raise web.HTTPConflict(
+                text="Telegram bot is already assigned to an Account"
+            ) from None
+        return web.json_response(account_json(updated))
 
     async def delete(self, request):
         account = await self._account(request)

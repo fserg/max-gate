@@ -1,4 +1,4 @@
-"""Plain-text MessageService for pinned PyMax 2.4.1; payload contract preserved."""
+"""Plain-text MessageService for pinned PyMax 2.5.0; payload contract preserved."""
 
 from pymax.api.binding import bind_api_model
 from pymax.api.messages.enums import MessagePayloadKey

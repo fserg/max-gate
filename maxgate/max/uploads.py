@@ -1,4 +1,4 @@
-"""Scoped HTTPS uploads for pinned PyMax 2.4.1, preserving its wire payloads."""
+"""Scoped HTTPS uploads for pinned PyMax 2.5.0, preserving its wire payloads."""
 
 import asyncio
 import base64
@@ -98,14 +98,19 @@ class GateUploadService(UploadService):
         finally:
             self._cleanup(self.file_upload_waiters, info.file_id, future)
 
-    async def upload_photo(self, photo, profile=False):
+    async def upload_photo(self, photo, profile=False, *, upload_type=0):
         data = await self.app.invoke(
-            Opcode.PHOTO_UPLOAD, payload=UploadPayload(profile=profile).to_payload()
+            Opcode.PHOTO_UPLOAD,
+            payload=UploadPayload(profile=profile, type=upload_type).to_payload(),
         )
         try:
             url = data.payload["url"]
-            photo_id = parse_qs(urlparse(url).query)["photoIds"][0]
-        except (KeyError, IndexError, TypeError) as exc:
+            if not isinstance(url, str) or not url:
+                raise TypeError("Missing photo upload URL")
+            query = parse_qs(urlparse(url).query)
+            photo_ids = query.get("photos") or query.get("photoIds")
+            photo_id = str(photo_ids[0]) if photo_ids else None
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
             raise UploadError("Invalid photo upload URL") from exc
         photo_data = photo.validate_photo()
         if not photo_data:
@@ -124,7 +129,15 @@ class GateUploadService(UploadService):
 
         async with self._post(url, body) as response:
             result = PhotoUploadResponse.model_validate(await response.json())
-        return AttachPhotoPayload(photo_token=result.photos[photo_id].token)
+        if photo_id is None:
+            if len(result.photos) != 1:
+                raise UploadError("Expected one photo in upload response without a photo id")
+            photo_id = next(iter(result.photos))
+        try:
+            token = result.photos[photo_id].token
+        except KeyError as exc:
+            raise UploadError("Photo upload response missing photo token") from exc
+        return AttachPhotoPayload(photo_token=token)
 
     async def upload_voice(self, voice):
         info = await self._info(Opcode.VIDEO_UPLOAD, VideoUploadResponse, type=2, uploader_type=1)

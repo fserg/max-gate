@@ -33,7 +33,9 @@ async def download(url: str, dest: Path, limit: int = 50 * 1024 * 1024) -> Path:
     context = oneme_ssl_context()
     dest.parent.mkdir(parents=True, exist_ok=True)
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=300)) as http:
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=600, sock_read=60)
+        ) as http:
             for _ in range(6):
                 if urlparse(url).scheme != "https":
                     raise ValueError("Media URL must use HTTPS")

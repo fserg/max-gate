@@ -42,11 +42,23 @@ class InternalApiClient:
                 return json.loads(raw) if raw else None
         except HTTPError as exc:
             # Only translate a known response; never render arbitrary bodies (credentials).
-            if method == "POST" and path == "/accounts" and exc.code == 400:
-                if exc.read(256) == b"Bot requires has_topics_enabled":
+            if exc.code == 400 and (
+                (method == "POST" and path == "/accounts")
+                or (
+                    method == "PATCH"
+                    and path.startswith("/accounts/")
+                    and not path.endswith("/topic")
+                )
+            ):
+                body = exc.read(256)
+                if body == b"Bot requires has_topics_enabled":
                     raise ApiRejected(
                         "У бота выключены темы. Включите Topics в BotFather для этого бота "
-                        "и повторите создание учетки. Темы нужны для режима личного Inbox."
+                        "и повторите попытку. Темы нужны для режима личного Inbox."
+                    ) from None
+                if body == b"Invalid Telegram bot token":
+                    raise ApiRejected(
+                        "Telegram отклонил токен бота. Проверьте токен в BotFather."
                     ) from None
             messages = {
                 400: "Проверьте поля и состояние учетки.",

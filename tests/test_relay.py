@@ -68,6 +68,7 @@ class FakeTg:
         self.edit_parts = AsyncMock()
         self.deletion_note = AsyncMock()
         self.note = AsyncMock()
+        self.set_reaction = AsyncMock(return_value=True)
         self.download = AsyncMock(side_effect=self._download)
 
     async def send(self, topic_id, message, *, progress=None):
@@ -1233,3 +1234,111 @@ async def test_dialog_topic_uses_current_name_without_renaming_existing(relay, e
     else:
         relay.tg.create_topic.assert_awaited_once_with("Анна Иванова", "DIALOG")
     relay.tg.edit_topic.assert_not_awaited()
+
+
+async def test_max_reaction_sets_updates_clears_and_skips_own_echo(relay):
+    link = await relay._link(10)
+    await relay.store.change_chat(link.id, topic_id=200)
+    await relay.store.link_messages(link.id, 123, [100, 101], "tg_to_max")
+    relay.max.add_reaction = AsyncMock()
+    relay.max.remove_reaction = AsyncMock()
+
+    # Owner puts 👍 in TG -> MAX; subsequent MAX push with only 👍 must not echo via bot.
+    await relay.tg_reaction(NS(message_id=100, new_reaction=[NS(type="emoji", emoji="👍")]))
+    await relay.max_reaction(
+        NS(
+            chat_id=10,
+            message_id=123,
+            counters=[NS(reaction="👍", count=1)],
+            total_count=1,
+            your_reaction="👍",
+        )
+    )
+    await relay.queues.drain()
+    relay.tg.set_reaction.assert_not_awaited()
+
+    # Interlocutor adds 🔥 while Owner still has 👍 -> bot sets 🔥 on part=0 (tg_id=100).
+    await relay.max_reaction(
+        NS(
+            chat_id=10,
+            message_id=123,
+            counters=[NS(reaction="👍", count=1), NS(reaction="🔥", count=1)],
+            total_count=2,
+            your_reaction=None,
+        )
+    )
+    await relay.queues.drain()
+    relay.tg.set_reaction.assert_awaited_once_with(100, "🔥")
+
+    # Duplicate event with same effective reaction is deduplicated.
+    await relay.max_reaction(
+        NS(
+            chat_id=10,
+            message_id=123,
+            counters=[NS(reaction="👍", count=1), NS(reaction="🔥", count=1)],
+            total_count=2,
+            your_reaction=None,
+        )
+    )
+    await relay.queues.drain()
+    assert relay.tg.set_reaction.await_count == 1
+
+    # Interlocutor removes 🔥 -> only Owner's 👍 remains -> bot clears its reaction.
+    await relay.max_reaction(
+        NS(
+            chat_id=10,
+            message_id=123,
+            counters=[NS(reaction="👍", count=1)],
+            total_count=1,
+            your_reaction=None,
+        )
+    )
+    await relay.queues.drain()
+    assert relay.tg.set_reaction.call_args_list[-1].args == (100, None)
+
+
+async def test_max_reaction_unsupported_emoji_uses_fallback_note_and_respects_mute(relay):
+    link = await relay._link(10)
+    await relay.store.change_chat(link.id, topic_id=200)
+    await relay.store.link_messages(link.id, 123, [100], "max_to_tg")
+    relay.tg.set_reaction = AsyncMock(side_effect=[False, True])
+
+    await relay.max_reaction(
+        NS(
+            chat_id=10,
+            message_id=123,
+            counters=[NS(reaction="🧪", count=1)],
+            total_count=1,
+            your_reaction=None,
+        )
+    )
+    await relay.queues.drain()
+    relay.tg.set_reaction.assert_awaited_once_with(100, "🧪")
+    relay.tg.note.assert_awaited_once_with("ℹ️ Реакция в MAX: 🧪", topic_id=200, reply_to=100)
+
+    # Muted link ignores MAX reactions.
+    await relay.store.change_chat(link.id, muted=True)
+    await relay.max_reaction(
+        NS(
+            chat_id=10,
+            message_id=123,
+            counters=[NS(reaction="🔥", count=1)],
+            total_count=1,
+            your_reaction=None,
+        )
+    )
+    await relay.queues.drain()
+    assert relay.tg.set_reaction.await_count == 1
+
+
+async def test_chat_queues_logs_retry_warning(caplog):
+    import logging
+
+    queues = ChatQueues(sleep=no_sleep)
+    run = AsyncMock(side_effect=[TimeoutError("slow upload"), None])
+    failed = AsyncMock()
+    with caplog.at_level(logging.WARNING, logger="maxgate"):
+        await queues.execute(Job(run, failed, "max_to_tg"))
+    assert run.await_count == 2
+    failed.assert_not_called()
+    assert any("Relay retry 1/3" in r.message for r in caplog.records)

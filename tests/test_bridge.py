@@ -234,6 +234,39 @@ async def test_guarded_pymax_translates_revocation(monkeypatch):
         await client._build_app().start()
 
 
+async def test_gate_client_start_closes_and_exits_on_revoked_session(monkeypatch, tmp_path):
+    from pymax import Client
+    from pymax.config import ExtraConfig
+    from pymax.exceptions import ApiError
+    from pymax.versions.catalog import VersionCatalog
+
+    from maxgate.max.providers import SavedSessionOnly
+
+    closed = AsyncMock()
+    app = NS(
+        start=AsyncMock(side_effect=ApiError(opcode=19, error="FAIL_LOGIN_TOKEN")),
+        close=closed,
+        connection=NS(is_open=False),
+        started=False,
+    )
+    app.api = NS(
+        uploads=NS(
+            app=app, file_upload_waiters={}, video_upload_waiters={}, voice_upload_waiters={}
+        )
+    )
+    monkeypatch.setattr(Client, "_build_app", lambda _: app)
+    client = GateClient(
+        phone="+1000",
+        work_dir=str(tmp_path),
+        catalog=VersionCatalog(),
+        auth_flow=SavedSessionOnly(),
+        extra_config=ExtraConfig(persist_session=False, relogin=False, log_level="WARNING"),
+    )
+    with pytest.raises(SessionLost):
+        await client.start()
+    closed.assert_awaited_once()
+
+
 async def test_pause_logout_and_credentials(storage, tmp_path):
     from pymax.session import SessionInfo
 
@@ -539,4 +572,214 @@ async def test_ui_rename_serializes_with_max_title_change_and_service_event(stor
         release.set()
         await task
         await relay.close(timeout=0.2)
+        await supervisor.close()
+
+
+async def test_patch_bot_token_same_bot_preserves_inbox_and_relaunches_error_account(
+    storage, tmp_path
+):
+    from pymax.session import SessionInfo
+
+    _, sessions, crypto = storage
+    launched = []
+    started = asyncio.Event()
+
+    class StubRunner:
+        started_at = None
+
+        def __init__(self, account, _sessions, _crypto, _settings, *, login=False):
+            self.account = account
+            self.login = login
+
+        async def run(self):
+            launched.append(
+                (self.account.id, crypto.decrypt(self.account.tg_bot_token_enc), self.login)
+            )
+            started.set()
+            await asyncio.Future()
+
+    supervisor = Supervisor(sessions, crypto, NS(data_dir=tmp_path), runner_factory=StubRunner)
+    await supervisor.storage.update(
+        1,
+        inbox_chat_id=100,
+        state="error",
+        state_reason="TelegramUnauthorizedError: Unauthorized",
+    )
+    old_enc = (await supervisor.storage.get(1)).tg_bot_token_enc
+    await SessionStore(1, sessions, crypto).save_session(
+        SessionInfo(token="fake-session", phone="+1001", device_id="dev")
+    )
+    store = RelayStorage(1, sessions)
+    link = await store.ensure_chat(10, "CHAT", "Title", 0)
+    await store.change_chat(link.id, topic_id=200, renamed_by_owner=True)
+    await store.link_messages(link.id, 1, [100], "max_to_tg")
+
+    bot = NS(
+        get_me=AsyncMock(return_value=NS(id=1, has_topics_enabled=True)),
+        session=NS(close=AsyncMock()),
+    )
+    api = InternalApi(supervisor, "fake", bot_factory=lambda _: bot)
+    req = NS(
+        match_info={"id": "1"},
+        json=AsyncMock(return_value={"tg_bot_token": "  reissued-bot-token  "}),
+    )
+    response = await api.errors(req, api.patch)
+    try:
+        assert response.status == 200
+        assert "reissued-bot-token" not in response.text
+        assert "tg_bot_token" not in response.text
+        await asyncio.wait_for(started.wait(), 1)
+        account = await supervisor.storage.get(1)
+        assert account.tg_bot_id == 1
+        assert account.tg_bot_token_enc != old_enc
+        assert crypto.decrypt(account.tg_bot_token_enc) == "reissued-bot-token"
+        assert account.inbox_chat_id == 100
+        assert account.state_reason is None
+        current = await store.chat(link_id=link.id)
+        assert current.topic_id == 200 and current.renamed_by_owner
+        assert len(await store.messages(link.id)) == 1
+        assert launched == [(1, "reissued-bot-token", False)]
+        bot.session.close.assert_awaited_once()
+        async with sessions() as session:
+            events = list(
+                await session.scalars(select(AccountEvent).where(AccountEvent.account_id == 1))
+            )
+        assert any(e.message == "Telegram bot token updated" for e in events)
+        assert all("reissued-bot-token" not in e.message for e in events)
+    finally:
+        await supervisor.close()
+
+
+async def test_patch_bot_token_different_bot_resets_inbox_and_rejects_conflict(storage, tmp_path):
+    _, sessions, crypto = storage
+    launched = []
+    started = asyncio.Event()
+
+    class StubRunner:
+        started_at = None
+
+        def __init__(self, account, _sessions, _crypto, _settings, *, login=False):
+            self.account = account
+            self.login = login
+
+        async def run(self):
+            launched.append(
+                (self.account.id, crypto.decrypt(self.account.tg_bot_token_enc), self.login)
+            )
+            started.set()
+            await asyncio.Future()
+
+    supervisor = Supervisor(sessions, crypto, NS(data_dir=tmp_path), runner_factory=StubRunner)
+    await supervisor.storage.update(1, inbox_chat_id=100, state="active")
+    store = RelayStorage(1, sessions)
+    link = await store.ensure_chat(10, "CHAT", "Title", 0)
+    await store.change_chat(link.id, topic_id=200, renamed_by_owner=True)
+    await store.link_messages(link.id, 1, [100], "max_to_tg")
+
+    bot_ids = {"conflict-token": 2, "fresh-bot-token": 999}
+
+    def bot_factory(token):
+        return NS(
+            get_me=AsyncMock(return_value=NS(id=bot_ids[token], has_topics_enabled=True)),
+            session=NS(close=AsyncMock()),
+        )
+
+    api = InternalApi(supervisor, "fake", bot_factory=bot_factory)
+    conflict_req = NS(
+        match_info={"id": "1"},
+        json=AsyncMock(return_value={"tg_bot_token": "conflict-token"}),
+    )
+    try:
+        with pytest.raises(web.HTTPConflict) as exc:
+            await api.errors(conflict_req, api.patch)
+        assert "already assigned" in exc.value.text
+        assert (await supervisor.storage.get(1)).inbox_chat_id == 100
+        assert (await store.chat(link_id=link.id)).topic_id == 200
+        assert not launched
+
+        switch_req = NS(
+            match_info={"id": "1"},
+            json=AsyncMock(return_value={"tg_bot_token": "fresh-bot-token"}),
+        )
+        response = await api.errors(switch_req, api.patch)
+        assert response.status == 200
+        await asyncio.wait_for(started.wait(), 1)
+        account = await supervisor.storage.get(1)
+        assert account.tg_bot_id == 999
+        assert crypto.decrypt(account.tg_bot_token_enc) == "fresh-bot-token"
+        assert account.inbox_chat_id is None
+        current = await store.chat(link_id=link.id)
+        assert current.topic_id is None and not current.renamed_by_owner
+        assert await store.messages(link.id) == []
+        assert launched == [(1, "fresh-bot-token", False)]
+        async with sessions() as session:
+            events = list(
+                await session.scalars(select(AccountEvent).where(AccountEvent.account_id == 1))
+            )
+        assert any("new bot; Inbox reset" in e.message for e in events)
+    finally:
+        await supervisor.close()
+
+
+@pytest.mark.parametrize(
+    "case,expected_text",
+    [
+        ("unauthorized", "Invalid Telegram bot token"),
+        ("invalid_format", "Invalid Telegram bot token"),
+        ("empty", "Invalid Telegram bot token"),
+        ("topics_disabled", "Bot requires has_topics_enabled"),
+    ],
+)
+async def test_patch_bot_token_validation_errors(storage, tmp_path, case, expected_text):
+    from aiogram.exceptions import TelegramUnauthorizedError
+    from aiogram.methods import GetMe
+    from aiogram.utils.token import TokenValidationError
+
+    _, sessions, crypto = storage
+    supervisor = Supervisor(sessions, crypto, NS(data_dir=tmp_path))
+    close_mock = AsyncMock()
+
+    def bot_factory(token):
+        if case == "invalid_format":
+            raise TokenValidationError("invalid token")
+        if case == "unauthorized":
+            return NS(
+                get_me=AsyncMock(
+                    side_effect=TelegramUnauthorizedError(
+                        method=GetMe(), message="Unauthorized"
+                    )
+                ),
+                session=NS(close=close_mock),
+            )
+        return NS(
+            get_me=AsyncMock(return_value=NS(id=1, has_topics_enabled=False)),
+            session=NS(close=close_mock),
+        )
+
+    api = InternalApi(supervisor, "fake", bot_factory=bot_factory)
+    req = NS(
+        match_info={"id": "1"},
+        json=AsyncMock(return_value={"tg_bot_token": "   " if case == "empty" else "123:bad"}),
+    )
+    try:
+        with pytest.raises(web.HTTPBadRequest) as exc:
+            await api.errors(req, api.patch)
+        assert exc.value.text == expected_text
+        assert crypto.decrypt((await supervisor.storage.get(1)).tg_bot_token_enc) == "fake-bot"
+        if case in {"unauthorized", "topics_disabled"}:
+            close_mock.assert_awaited_once()
+        if case == "topics_disabled":
+            # Supergroup Inbox does not require has_topics_enabled.
+            sg_req = NS(
+                match_info={"id": "1"},
+                json=AsyncMock(
+                    return_value={"inbox_mode": "supergroup", "tg_bot_token": "123:ok-sg"}
+                ),
+            )
+            response = await api.errors(sg_req, api.patch)
+            assert response.status == 200
+            assert (
+                crypto.decrypt((await supervisor.storage.get(1)).tg_bot_token_enc) == "123:ok-sg"
+            )
+    finally:
         await supervisor.close()

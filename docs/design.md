@@ -28,11 +28,12 @@ Gate переносит переписку между MAX и Telegram в обе 
 - Catch-up после простоя, `/history N` по запросу.
 - Несколько Account, вход в MAX по SMS с 2FA-паролем, веб-интерфейс Operator.
 - Два режима Inbox: личный чат с ботом (по умолчанию) и супергруппа-форум.
-- Реакции Telegram → MAX (добавлено 13.09.2026 по итогам живой проверки).
+- Реакции в обе стороны: Telegram → MAX (добавлено 13.09.2026) и MAX → Telegram через
+  `setMessageReaction` с Fallback-Note при неподдерживаемом эмодзи Telegram (добавлено 05.12.2026
+  после обновления на PyMax 2.5.0 и подтверждения доставки `opcode=155`).
 - Topic по запросу Operator из UI, без ожидания первого сообщения (добавлено 13.09.2026).
 
-Не входит (v2): реакции MAX → Telegram (сервер не присылает событие о реакции собеседника,
-PyMax issue #97; проверяется зондом), начало разговора из Telegram
+Не входит (v2): начало разговора из Telegram
 (`/chats`, `/find`), локальный Bot API server для больших файлов, вход по QR через Web-клиент,
 отметка «прочитано» в MAX, typing и presence.
 
@@ -136,7 +137,7 @@ MessageLink старше 90 дней удаляются ежесуточно. О
 |---|---|
 | `GET /health` | Живость процесса |
 | `GET /accounts`, `POST /accounts` | Список, создание. При создании проверяется токен бота через `getMe`; для режима `private` требуется `has_topics_enabled` |
-| `GET /accounts/{id}`, `PATCH /accounts/{id}`, `DELETE /accounts/{id}` | Карточка, правка настроек (`owner_tg_user_id`, `inbox_mode`, `relay_channels`, `name`), удаление |
+| `GET /accounts/{id}`, `PATCH /accounts/{id}`, `DELETE /accounts/{id}` | Карточка, правка настроек (`owner_tg_user_id`, `inbox_mode`, `relay_channels`, `name`, `tg_bot_token` с проверкой `getMe`: при том же `bot_id` Inbox и Topic сохраняются, при другом сбрасываются), удаление |
 | `POST /accounts/{id}/login` | Запустить вход: запрос SMS-кода |
 | `POST /accounts/{id}/login/code`, `POST /accounts/{id}/login/password` | Передать код, передать пароль 2FA |
 | `POST /accounts/{id}/pause`, `POST /accounts/{id}/resume` | Пауза и возобновление |
@@ -234,7 +235,13 @@ MessageLink старше 90 дней удаляются ежесуточно. О
   собственное переименование (runner помнит свои ожидающие правки имени).
 - Telegram `message_reaction` в Topic (подписка через `allowed_updates`) → MessageLink →
   `add_reaction` или `remove_reaction` в MAX с тем же эмодзи; реакция на сообщение без
-  MessageLink игнорируется. Обратное направление ждёт события от сервера MAX (раздел 2).
+  MessageLink игнорируется (Note).
+- MAX `on_reaction_update` (`NOTIF_MSG_REACTIONS_CHANGED` / `NOTIF_MSG_YOU_REACTED`) →
+  MessageLink (`part=0`) → вычитание собственной реакции Owner → `setMessageReaction` ботом
+  в Telegram (наиболее частая чужая реакция; снятие при пустом остатке). Если эмодзи не
+  принимается Telegram Bot API (`REACTION_INVALID` даже после переключения `U+FE0F`),
+  уходит Fallback-Note «ℹ️ Реакция в MAX: <эмодзи>» ответом на сообщение. Оба направления
+  реакций сериализуются в отдельной очереди `reaction` на ChatLink.
 
 ## 7. Содержимое и Fallback
 
@@ -383,7 +390,7 @@ tests/               юнит-тесты domain и relay на фейковых �
 | Топики в личном чате свежая функция Telegram (issue #847) | Живой тест 13.09.2026 прошёл; режим `supergroup` как запасной |
 | Отправка голосовых в MAX ломается в PyMax 2.4.x | Fallback файлом |
 | Неизвестно, приходят ли события о сообщениях Owner с телефона | Проверяется на первой живой сессии; при отсутствии история в Topic будет без них |
-| Реакции из MAX сервер не присылает | Telegram → MAX в v1; MAX → Telegram после появления события |
+| Telegram Bot API ограничивает бота одной реакцией и фиксированным списком эмодзи | Для MAX → Telegram ставится наиболее частая чужая реакция через `setMessageReaction`; при `REACTION_INVALID` — Fallback-Note ответом |
 
 ## 13. Порядок реализации
 

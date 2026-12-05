@@ -200,3 +200,61 @@ async def test_all_uploads_validate_every_hop(monkeypatch, kind, route):
             assert bodies[0] is not bodies[1]
     assert not service.video_upload_waiters
     assert not service.voice_upload_waiters
+
+
+@pytest.mark.parametrize(
+    "url,photos,expected_token,expected_error",
+    [
+        ("https://iu2.oneme.ru/u?photos=42", {"42": {"token": "tok-photos"}}, "tok-photos", None),
+        ("https://iu2.oneme.ru/u?photoIds=42", {"42": {"token": "tok-ids"}}, "tok-ids", None),
+        ("https://iu2.oneme.ru/u?token=abc", {"99": {"token": "tok-only"}}, "tok-only", None),
+        (
+            "https://iu2.oneme.ru/u?token=abc",
+            {"1": {"token": "a"}, "2": {"token": "b"}},
+            None,
+            "Expected one photo",
+        ),
+        ("https://iu2.oneme.ru/u?photos=42", {"99": {"token": "wrong"}}, None, "missing photo"),
+        ("", {"42": {"token": "unused"}}, None, "Invalid photo upload URL"),
+    ],
+)
+async def test_photo_upload_handles_250_url_formats(
+    monkeypatch, url, photos, expected_token, expected_error
+):
+    from maxgate.max.uploads import GateUploadService
+
+    invoke = AsyncMock(return_value=NS(payload={"url": url}))
+    app = NS(
+        dispatcher=NS(on_internal=lambda _: lambda fn: fn),
+        config=NS(proxy=None, upload_timeout=10),
+        invoke=invoke,
+    )
+    service = GateUploadService(UploadService(app))
+
+    class Response:
+        status = 200
+        headers = {}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def json(self):
+            return {"photos": photos}
+
+    class Http(Response):
+        def post(self, *args, **kwargs):
+            return Response()
+
+    monkeypatch.setattr("maxgate.max.uploads.aiohttp.ClientSession", lambda **_: Http())
+    photo = NS(validate_photo=lambda: ("jpg", "image/jpeg"), read=AsyncMock(return_value=b"img"))
+
+    if expected_error:
+        with pytest.raises(UploadError, match=expected_error):
+            await service.upload_photo(photo, upload_type=1)
+    else:
+        result = await service.upload_photo(photo, upload_type=1)
+        assert result.photo_token == expected_token
+    assert invoke.call_args.kwargs["payload"]["type"] == 1

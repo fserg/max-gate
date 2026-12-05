@@ -758,3 +758,53 @@ def test_create_error_survives_refresh(ui):
     )
     app.run()
     assert any("BotFather" in e.value for e in app.error)
+
+
+def test_settings_bot_token_optional_and_clears_after_save(ui):
+    app, api = ui
+    sign_in(app)
+    click(app, "save_1", name_1="Still Active")
+    assert api.calls[-1][0:2] == ("PATCH", "/accounts/1")
+    assert "tg_bot_token" not in api.calls[-1][2]
+    click(app, "save_1", bot_token_1="  123:reissued-token  ")
+    assert api.calls[-1][0:2] == ("PATCH", "/accounts/1")
+    assert api.calls[-1][2]["tg_bot_token"] == "123:reissued-token"
+    assert mount_key("bot_token_1") not in app.session_state
+    token = component(app, "bot_token_1_1")
+    assert json.loads(token.proto.json)["state"]["value"] == ""
+
+
+def test_settings_bot_token_error_survives_refresh_and_clears_token(ui):
+    app, api = ui
+    sign_in(app)
+
+    def reject(*args):
+        raise ApiRejected("Telegram отклонил токен бота. Проверьте токен в BotFather.")
+
+    api.request = reject
+    click(app, "save_1", bot_token_1="bad-bot-secret")
+    app.run()
+    assert any("отклонил токен бота" in e.value for e in app.error)
+    assert mount_key("bot_token_1") not in app.session_state
+    token = component(app, "bot_token_1_1")
+    assert json.loads(token.proto.json)["state"]["value"] == ""
+    click(app, "back_1")
+    assert "settings_error_1" not in app.session_state
+
+
+@pytest.mark.parametrize(
+    "method,path,body,match",
+    [
+        ("PATCH", "/accounts/2", b"Invalid Telegram bot token", "отклонил токен"),
+        ("PATCH", "/accounts/2", b"Bot requires has_topics_enabled", "BotFather"),
+        ("POST", "/accounts", b"Invalid Telegram bot token", "отклонил токен"),
+    ],
+)
+def test_bot_token_api_errors_are_actionable(method, path, body, match):
+    def rejected(request, timeout):
+        raise HTTPError("http://fake", 400, "Bad Request", {}, io.BytesIO(body))
+
+    client = InternalApiClient("http://fake", "secret-token", transport=rejected)
+    with pytest.raises(ApiRejected, match=match) as error:
+        client.request(method, path, {"tg_bot_token": "secret-token"})
+    assert "secret-token" not in str(error.value)

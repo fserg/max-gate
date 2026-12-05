@@ -424,7 +424,7 @@ def account_settings(client, account, *, disabled=False):
             with left:
                 st.subheader("Настройки")
                 st.caption(
-                    "Смена Owner или режима Inbox потребует нового /start. "
+                    "Смена Owner, режима Inbox или другого бота потребует нового /start. "
                     "Старые Topic сохранятся в Telegram."
                 )
             with right:
@@ -449,21 +449,42 @@ def account_settings(client, account, *, disabled=False):
                 label="Переносить Channel",
                 key=f"channels_{account_id}",
             )
-        st.caption("Owner: несколько Telegram id через запятую, первый — основной.")
+        token_key = f"bot_token_{account_id}"
+        error_key = f"settings_error_{account_id}"
+        bot_token = field(
+            "Новый токен Telegram-бота (необязательно)",
+            token_key,
+            secret=True,
+            placeholder="Оставьте пустым, чтобы не менять текущий токен",
+        )
+        st.caption(
+            "Owner: несколько Telegram id через запятую, первый — основной. "
+            "Если перевыпущен токен того же бота, Inbox и Topic сохранятся."
+        )
         if save:
+            st.session_state.pop(error_key, None)
             if (parsed_owners := owner_ids(owner)) is not None:
+                payload = dict(
+                    name=name,
+                    owner_tg_user_id=parsed_owners[0],
+                    extra_owner_tg_user_ids=parsed_owners[1:],
+                    inbox_mode=mode,
+                    relay_channels=channels,
+                )
+                clear_keys = ()
+                if bot_token.strip():
+                    payload["tg_bot_token"] = bot_token.strip()
+                    clear_keys = (token_key,)
                 invoke(
                     client,
                     "PATCH",
                     f"/accounts/{account_id}",
-                    dict(
-                        name=name,
-                        owner_tg_user_id=parsed_owners[0],
-                        extra_owner_tg_user_ids=parsed_owners[1:],
-                        inbox_mode=mode,
-                        relay_channels=channels,
-                    ),
+                    payload,
+                    clear_keys=clear_keys,
+                    error_key=error_key,
                 )
+        if error := st.session_state.get(error_key):
+            st.error(error)
     with st.container(border=True, key="danger"):
         left, right = st.columns([3, 1])
         with left:
@@ -637,6 +658,7 @@ def account_card(client, account, events, chats, *, disabled=False):
     path = f"/accounts/{account_id}"
     if button("← Все учетки", f"back_{account_id}", variant="ghost"):
         st.session_state.pop("selected_account", None)
+        st.session_state.pop(f"settings_error_{account_id}", None)
         st.rerun()
     with st.container(key="account_heading"):
         left, right = st.columns([3, 2.4])

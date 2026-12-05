@@ -3,7 +3,7 @@ from dataclasses import replace
 from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart
-from aiogram.types import Message, ReplyParameters
+from aiogram.types import Message, ReactionTypeEmoji, ReplyParameters
 from sqlalchemy import update
 
 from maxgate.db.models import Account
@@ -175,6 +175,41 @@ class TgBot:
             if reply_to
             else None,
         )
+
+    async def set_reaction(self, message_id: int, emoji: str | None) -> bool:
+        """Ставит или снимает реакцию бота в Inbox; False если эмодзи не поддерживается Telegram."""
+
+        async def apply(value: str | None):
+            await self.bot.set_message_reaction(
+                chat_id=self.account.inbox_chat_id,
+                message_id=message_id,
+                reaction=[ReactionTypeEmoji(emoji=value)] if value else [],
+            )
+
+        try:
+            await apply(emoji)
+            return True
+        except TelegramBadRequest as exc:
+            detail = exc.message.lower()
+            if any(
+                marker in detail
+                for marker in (
+                    "message to react not found",
+                    "message_id_invalid",
+                    "message not found",
+                )
+            ):
+                return True
+            if "reaction_invalid" not in detail or not emoji:
+                raise
+            alternate = emoji.replace("\ufe0f", "") if "\ufe0f" in emoji else emoji + "\ufe0f"
+            try:
+                await apply(alternate)
+                return True
+            except TelegramBadRequest as retry_exc:
+                if "reaction_invalid" in retry_exc.message.lower():
+                    return False
+                raise
 
     async def delete(self, message_id):
         try:

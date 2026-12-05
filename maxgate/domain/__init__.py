@@ -233,3 +233,27 @@ def join_text(messages):
         entities.extend(replace(e, offset=e.offset + shift) for e in message.entities)
         text += message.text
     return RelayMessage(text=text, entities=entities)
+
+
+def _normalize_emoji(emoji: str) -> str:
+    return emoji.replace("\ufe0f", "")
+
+
+def pick_other_reaction(counters, own_emoji: str | None = None) -> str | None:
+    """Выбирает реакцию собеседников из счётчиков MAX, вычитая собственную реакцию Owner."""
+    own_key = _normalize_emoji(own_emoji) if own_emoji else None
+    remaining = []
+    subtracted = False
+    for item in counters or []:
+        emoji = value(item, "reaction")
+        count = value(item, "count", 0)
+        if not emoji or not isinstance(count, int) or count <= 0:
+            continue
+        if own_key and not subtracted and _normalize_emoji(emoji) == own_key:
+            count -= 1
+            subtracted = True
+        if count > 0:
+            remaining.append((emoji, count))
+    if not remaining:
+        return None
+    return max(remaining, key=lambda pair: pair[1])[0]

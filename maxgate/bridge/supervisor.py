@@ -2,6 +2,7 @@ import asyncio
 from contextlib import suppress
 
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 
 from maxgate.bridge.runner import AccountRunner
 from maxgate.bridge.storage import AccountStorage
@@ -9,6 +10,10 @@ from maxgate.db.models import Account, MaxSession
 from maxgate.max.client import SessionLost
 from maxgate.relay.errors import reason
 from maxgate.relay.storage import RelayStorage
+
+
+class BotConflict(ValueError):
+    pass
 
 
 class Supervisor:
@@ -129,28 +134,63 @@ class Supervisor:
             account = await self.storage.get(account_id)
             if account is None:
                 raise ValueError("Account not found")
-            if (
+            bot_token_changed = "tg_bot_token_enc" in changes
+            bot_id_changed = "tg_bot_id" in changes and changes["tg_bot_id"] != account.tg_bot_id
+            if bot_id_changed:
+                async with self.sessions() as session:
+                    conflict = await session.scalar(
+                        select(Account.id).where(
+                            Account.tg_bot_id == changes["tg_bot_id"],
+                            Account.id != account_id,
+                        )
+                    )
+                if conflict is not None:
+                    raise BotConflict("Telegram bot is already assigned to an Account")
+            reset_inbox = (
                 changes.get("inbox_mode", account.inbox_mode) != account.inbox_mode
                 or changes.get("owner_tg_user_id", account.owner_tg_user_id)
                 != account.owner_tg_user_id
-            ):
-                changes["inbox_chat_id"] = None
+                or bot_id_changed
+            )
+            if reset_inbox or bot_token_changed:
                 from sqlalchemy import update
 
                 from maxgate.db.models import ChatLink, MessageLink
 
                 await self._stop(account_id)
-                async with self.sessions.begin() as session:
-                    await session.execute(
-                        update(ChatLink)
-                        .where(ChatLink.account_id == account_id)
-                        .values(topic_id=None, topic_title=None, renamed_by_owner=False)
+                if reset_inbox:
+                    changes["inbox_chat_id"] = None
+                    async with self.sessions.begin() as session:
+                        await session.execute(
+                            update(ChatLink)
+                            .where(ChatLink.account_id == account_id)
+                            .values(topic_id=None, topic_title=None, renamed_by_owner=False)
+                        )
+                        await session.execute(
+                            delete(MessageLink).where(MessageLink.account_id == account_id)
+                        )
+                if bot_token_changed and account.state == "error":
+                    changes["state_reason"] = None
+                try:
+                    updated = await self.storage.update(account_id, **changes)
+                except IntegrityError:
+                    if bot_id_changed:
+                        raise BotConflict(
+                            "Telegram bot is already assigned to an Account"
+                        ) from None
+                    raise
+                if bot_token_changed:
+                    await self.storage.event(
+                        account_id,
+                        "Telegram bot token updated (new bot; Inbox reset)"
+                        if bot_id_changed
+                        else "Telegram bot token updated",
                     )
-                    await session.execute(
-                        delete(MessageLink).where(MessageLink.account_id == account_id)
-                    )
-                updated = await self.storage.update(account_id, **changes)
-                if account.state == "active":
+                should_launch = account.state == "active"
+                if not should_launch and bot_token_changed and account.state == "error":
+                    async with self.sessions() as session:
+                        should_launch = await session.get(MaxSession, account_id) is not None
+                if should_launch:
                     await self.launch(account_id)
                 return updated
             updated = await self.storage.update(account_id, **changes)

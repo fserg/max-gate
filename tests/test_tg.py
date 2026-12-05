@@ -7,7 +7,14 @@ from aiogram.types import Message
 
 from maxgate.domain import Attachment, Entity, RelayMessage
 from maxgate.tg.bot import TOPIC_COLORS, TgBot
-from maxgate.tg.media import DOWNLOAD_LIMIT, MediaTooLarge, download, send
+from maxgate.tg.media import (
+    DOWNLOAD_LIMIT,
+    DOWNLOAD_TIMEOUT,
+    UPLOAD_TIMEOUT,
+    MediaTooLarge,
+    download,
+    send,
+)
 from maxgate.tg.messages import from_telegram
 
 
@@ -109,7 +116,12 @@ async def test_album_family_and_batch_limits(tmp_path):
     attachments = [Attachment("photo", path)] * 12 + [Attachment("document", path)]
     await send(bot, 10, 2, RelayMessage(attachments=attachments))
     assert [len(c.kwargs["media"]) for c in bot.send_media_group.call_args_list] == [10, 2]
+    assert all(
+        c.kwargs["request_timeout"] == UPLOAD_TIMEOUT
+        for c in bot.send_media_group.call_args_list
+    )
     bot.send_document.assert_awaited_once()
+    assert bot.send_document.call_args.kwargs["request_timeout"] == UPLOAD_TIMEOUT
 
 
 async def test_voice_sniff_and_duration(tmp_path):
@@ -129,7 +141,8 @@ async def test_download_limit_and_partial_cleanup(tmp_path):
         await download(bot, Attachment("document", "id", size=DOWNLOAD_LIMIT + 1), tmp_path / "x")
     bot.get_file.assert_not_called()
 
-    async def oversized(_, output):
+    async def oversized(_, output, **kwargs):
+        assert kwargs["timeout"] == DOWNLOAD_TIMEOUT
         output.write(b"x" * (DOWNLOAD_LIMIT + 1))
 
     bot.download_file.side_effect = oversized
@@ -268,3 +281,38 @@ async def test_delete_copy_and_ignore_only_already_missing_message(storage):
     await adapter.delete(100)
     with pytest.raises(TelegramBadRequest):
         await adapter.delete(100)
+
+
+async def test_set_reaction_selector_retry_unsupported_and_missing(storage):
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.methods import SetMessageReaction
+
+    _, sessions, _ = storage
+    method = SetMessageReaction(chat_id=10, message_id=50)
+    invalid = TelegramBadRequest(method=method, message="Bad Request: REACTION_INVALID")
+    missing = TelegramBadRequest(
+        method=method, message="Bad Request: message to react not found"
+    )
+    other = TelegramBadRequest(method=method, message="Bad Request: chat not found")
+
+    fake = SimpleNamespace(
+        set_message_reaction=AsyncMock(
+            side_effect=[True, True, invalid, True, invalid, invalid, missing, other]
+        )
+    )
+    adapter = TgBot("", SimpleNamespace(inbox_chat_id=10), sessions, bot=fake)
+
+    assert await adapter.set_reaction(50, "🔥") is True
+    assert fake.set_message_reaction.call_args.kwargs["reaction"][0].emoji == "🔥"
+    assert await adapter.set_reaction(50, None) is True
+    assert fake.set_message_reaction.call_args.kwargs["reaction"] == []
+    # Toggles U+FE0F once on REACTION_INVALID and succeeds.
+    assert await adapter.set_reaction(50, "❤️") is True
+    assert fake.set_message_reaction.call_args.kwargs["reaction"][0].emoji == "❤"
+    # Returns False when emoji is unsupported in both variants.
+    assert await adapter.set_reaction(50, "🧪") is False
+    # Missing message copy is treated as already handled.
+    assert await adapter.set_reaction(50, "👍") is True
+    # Other Telegram errors still propagate.
+    with pytest.raises(TelegramBadRequest):
+        await adapter.set_reaction(50, "👍")

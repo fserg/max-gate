@@ -31,7 +31,7 @@ def is_session_lost(exc):
 
 
 class GateClient(Client):
-    """PyMax 2.4.1: прерывает цикл start при отзыве Session и relogin=False."""
+    """PyMax 2.5.0: подменяет uploads/messages и переводит отзыв Session в SessionLost."""
 
     async def send_message(self, *args, elements=None, **kwargs):
         return await self._app.api.messages.send_message(*args, elements=elements, **kwargs)
@@ -102,6 +102,7 @@ class MaxClient:
             "message_edit",
             "message_delete",
             "chat_update",
+            "reaction_update",
             "disconnect",
             "error",
         }:
@@ -223,7 +224,7 @@ class MaxClient:
         except Exception as exc:
             if permanent_max_error(exc) or not any(a.kind == "voice" for a in message.attachments):
                 raise
-            # PyMax 2.4.1 иногда не завершает загрузку Voice (исследование, §6).
+            # PyMax 2.5.0 иногда не завершает загрузку Voice (design.md §7.2).
             fallback = RelayMessage(
                 text=message.text + "\n🎤 Голосовое сообщением-файлом",
                 entities=message.entities,

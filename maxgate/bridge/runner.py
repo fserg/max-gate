@@ -114,6 +114,7 @@ class AccountRunner:
                 ("message_edit", self.relay.max_edit),
                 ("message_delete", self.relay.max_delete),
                 ("chat_update", self.relay.chat_update),
+                ("reaction_update", self.relay.max_reaction),
             ):
 
                 async def callback(data, _, method=method):

@@ -15,6 +15,8 @@ from maxgate.domain import RelayMessage, split_text, utf16_length, voice_kind
 
 UPLOAD_LIMIT = 50 * 1024 * 1024
 DOWNLOAD_LIMIT = 20 * 1024 * 1024
+UPLOAD_TIMEOUT = 300
+DOWNLOAD_TIMEOUT = 300
 
 
 class MediaTooLarge(ValueError):
@@ -53,7 +55,9 @@ async def download(bot, attachment, dest: Path) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     try:
         with dest.open("wb") as output:
-            await bot.download_file(info.file_path, LimitedWriter(output, DOWNLOAD_LIMIT))
+            await bot.download_file(
+                info.file_path, LimitedWriter(output, DOWNLOAD_LIMIT), timeout=DOWNLOAD_TIMEOUT
+            )
         return dest
     except BaseException:
         dest.unlink(missing_ok=True)
@@ -135,7 +139,15 @@ async def send(bot, inbox_chat_id: int, topic_id: int, message: RelayMessage, *,
                 )
                 for n, (a, f) in enumerate(batch)
             ]
-            result.extend(await deliver(bot.send_media_group, album=True, media=items, **common))
+            result.extend(
+                await deliver(
+                    bot.send_media_group,
+                    album=True,
+                    media=items,
+                    request_timeout=UPLOAD_TIMEOUT,
+                    **common,
+                )
+            )
         elif attachment.kind in {"contact", "location"}:
             result.extend(
                 await deliver(
@@ -143,7 +155,7 @@ async def send(bot, inbox_chat_id: int, topic_id: int, message: RelayMessage, *,
                 )
             )
         else:
-            kwargs = {attachment.kind: file, **common}
+            kwargs = {attachment.kind: file, "request_timeout": UPLOAD_TIMEOUT, **common}
             if attachment.kind != "video_note":
                 kwargs.update(caption=caption, caption_entities=caption_entities, parse_mode=None)
             if attachment.duration is not None and attachment.kind in {
